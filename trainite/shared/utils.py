@@ -538,7 +538,7 @@ def attach_lr_scheduler(
     optimizer: Any,
     total_iters: int,
     peak_lr: float,
-) -> None:
+) -> ParamScheduler:
     """Attach a linear warm-up + linear decay learning-rate schedule to the engine.
 
     The schedule has two phases:
@@ -566,6 +566,7 @@ def attach_lr_scheduler(
         warmup_duration=warmup_iters,
     )
     engine.add_event_handler(Events.ITERATION_COMPLETED, scheduler)
+    return scheduler
 
 
 def attach_early_stopping(

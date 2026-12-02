@@ -67,6 +67,41 @@ Inside it you get:
 - `best_*` checkpoint if validation exists
 - TensorBoard logs
 
+### Saving additional state
+
+By default, `last.pt` and `best.pt` contain only model and optimizer state.
+Before calling `run()`, you can add stateful objects to Ignite's existing
+checkpoint mapping. Run this from your generated project directory:
+
+```python
+from config import ProjectConfig
+from trainer import Trainer
+from utils import load_config
+
+config = load_config("config.yaml", ProjectConfig)
+trainer = Trainer(config)
+if trainer.last_checkpoint is not None:
+    trainer.last_checkpoint.to_save.update({
+        "trainer": trainer.trainer,
+        "lr_scheduler": trainer.lr_scheduler,
+    })
+trainer.run()
+```
+
+You can also register your own objects implementing `state_dict()` and
+`load_state_dict()` in the same mapping. Register live objects, not their state
+dictionaries, and keep the existing `model` and `optimizer` entries. This extends
+only `last.pt`; `best.pt` stays unchanged.
+
+Restore selected objects yourself with Ignite's `Checkpoint.load_objects()` after
+constructing a compatible trainer and before calling `run()`. Serialization must
+be compatible with your chosen `torch.load()` options. Engine and scheduler state
+alone do not restore RNG, dataloader progress, or AMP scaler state.
+
+Checkpoint handlers exist only on the main process. Additional objects must be
+safe to serialize on that process without distributed collectives. Restore the
+appropriate state on every rank; per-rank state needs separate handling.
+
 ## Config knobs
 
 ### `epochs`

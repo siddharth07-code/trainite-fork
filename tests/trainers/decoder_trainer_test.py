@@ -41,7 +41,7 @@ from trainite.models.gemma4_moe import Gemma4MoEModel, GemmaMoECausalLMLoss, loa
 from trainite.models.rope_transformer import RoPETransformerModel
 from trainite.preprocessors.char_tokenizer import CharTokenizer
 from ignite.engine import Events
-from ignite.handlers import EarlyStopping
+from ignite.handlers import Checkpoint, EarlyStopping
 import ignite.distributed as idist
 
 
@@ -280,6 +280,7 @@ def test_decoder_trainer_init(project_config):
     assert trainer.val_loader is not None
     assert len(trainer.train_loader) == 4  # 16 / 4
     assert len(trainer.val_loader) == 2  # 8 / 4
+    assert trainer.trainer.has_event_handler(trainer.lr_scheduler, Events.ITERATION_COMPLETED)
 
 
 class DoubleCELoss(nn.Module):
@@ -319,8 +320,30 @@ def test_device_auto_selection(project_config):
     assert device_str == device.type
 
 
-def test_decoder_trainer_run_with_val(project_config, temp_run_dir):
+@pytest.mark.parametrize("extra_states", [False, True])
+def test_decoder_trainer_run_with_val(project_config, temp_run_dir, extra_states):
+    class Counter:
+        def __init__(self):
+            self.value = 0
+
+        def state_dict(self):
+            return {"value": self.value}
+
+        def load_state_dict(self, state):
+            self.value = state["value"]
+
     trainer = create_trainer_from_config(project_config)
+    assert trainer.last_checkpoint is not None
+    if extra_states:
+        counter = Counter()
+        trainer.last_checkpoint.to_save.update(
+            {"trainer": trainer.trainer, "lr_scheduler": trainer.lr_scheduler, "custom_state": counter}
+        )
+
+        def increment_counter(engine):
+            counter.value += 1
+
+        trainer.trainer.add_event_handler(Events.ITERATION_COMPLETED, increment_counter)
     trainer.run()
 
     # Check if run directory was created
@@ -337,9 +360,80 @@ def test_decoder_trainer_run_with_val(project_config, temp_run_dir):
     checkpoints = list(run_dir.glob("*.pt"))
     assert len(checkpoints) >= 2
 
+    last_state = torch.load(run_dir / "last.pt", map_location="cpu", weights_only=True)
+    best_state = torch.load(run_dir / "best.pt", map_location="cpu", weights_only=True)
+    assert set(best_state) == {"model", "optimizer"}
+    assert set(last_state) == {"model", "optimizer"} | (
+        {"trainer", "lr_scheduler", "custom_state"} if extra_states else set()
+    )
+    if extra_states:
+        assert last_state["trainer"] == trainer.trainer.state_dict()
+        assert last_state["lr_scheduler"] == trainer.lr_scheduler.state_dict()
+        assert last_state["custom_state"] == {"value": trainer.trainer.state.iteration}
+        restored_counter = Counter()
+        Checkpoint.load_objects({"custom_state": restored_counter}, last_state)
+        assert restored_counter.value == trainer.trainer.state.iteration > 0
+
     event_handlers = trainer.val_evaluator._event_handlers.get(Events.COMPLETED, [])
     assert any(isinstance(h[0], EarlyStopping) for h in event_handlers)
     assert trainer.best_checkpoint is not None
+
+
+def test_decoder_trainer_manual_checkpoint_restoration(project_config):
+    project_config.trainer.epochs = 2
+    project_config.trainer.early_stopping_patience = None
+    project_config.data.test = None
+
+    def build_trainer(run_name):
+        config = project_config.model_copy(deep=True)
+        config.output.run_name = run_name
+        trainer = create_trainer_from_config(config)
+        assert trainer.test_loader is None
+        sample = {"input_ids": torch.tensor([1, 2, 3, 4]), "labels": torch.tensor([2, 3, 4, 5])}
+        trainer.train_loader = torch.utils.data.DataLoader([sample] * 16, batch_size=4)
+        trace = []
+        trainer.trainer.add_event_handler(
+            Events.ITERATION_STARTED,
+            lambda engine: trace.append((engine.state.iteration, trainer.optimizer.param_groups[0]["lr"])),
+        )
+        return trainer, trace
+
+    uninterrupted, expected_trace = build_trainer("uninterrupted")
+    uninterrupted.run()
+
+    interrupted, first_trace = build_trainer("interrupted")
+    assert interrupted.last_checkpoint is not None
+    interrupted.last_checkpoint.to_save.update(
+        {"trainer": interrupted.trainer, "lr_scheduler": interrupted.lr_scheduler}
+    )
+    interrupted.trainer.add_event_handler(Events.EPOCH_COMPLETED, lambda engine: engine.terminate())
+    interrupted.run()
+    checkpoint = torch.load(interrupted.run_dir / "last.pt", map_location="cpu", weights_only=True)
+    assert checkpoint["trainer"]["iteration"] == 4
+
+    restored, remaining_trace = build_trainer("restored")
+    Checkpoint.load_objects(
+        {
+            "model": restored.accelerator.unwrap_model(restored.model),
+            "optimizer": restored.optimizer,
+            "trainer": restored.trainer,
+            "lr_scheduler": restored.lr_scheduler,
+        },
+        checkpoint,
+    )
+    restored.run()
+
+    assert first_trace + remaining_trace == expected_trace
+    assert restored.trainer.state.iteration == uninterrupted.trainer.state.iteration == 8
+    assert restored.lr_scheduler.state_dict() == uninterrupted.lr_scheduler.state_dict()
+    for name, value in uninterrupted.model.state_dict().items():
+        torch.testing.assert_close(restored.model.state_dict()[name], value, rtol=0, atol=0)
+    expected_optimizer = uninterrupted.optimizer.state_dict()
+    actual_optimizer = restored.optimizer.state_dict()
+    assert actual_optimizer["param_groups"] == expected_optimizer["param_groups"]
+    for param_id, state in expected_optimizer["state"].items():
+        for name, value in state.items():
+            torch.testing.assert_close(actual_optimizer["state"][param_id][name], value, rtol=0, atol=0)
 
 
 def test_decoder_trainer_test_no_loader(project_config):
